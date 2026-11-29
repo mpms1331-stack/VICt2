@@ -4,6 +4,8 @@ A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (
 
 **This repository contains no game files, code, or assets.** You need your own legally obtained copy/dump of the title. It is not affiliated with or endorsed by the game's developer or publisher.
 
+> **RAM roadmap (fr):** the full plan to bring the process under **10 GB of RAM** — measurements, research across the PortWatch VI forks (Kelvaroq, VIctory-NVIDIA, DexNom, sureVI, RAZDA4A-XEN, …), budget and phased tasks — is in [`docs/PLAN-RAM-10GB.md`](docs/PLAN-RAM-10GB.md).
+
 ## What this 4 GB VRAM fork adds
 
 * **Native 1080p menus & loading screens with scaled 3D rendering:** keeps Plane 1 UI/menus/loading artwork uncapped (`world_targets_active()` threshold at 280 MiB in `resource.rs` + `VICTORY_DISPLAY_MODE=1920x1080`) while scaling the 3D scene (`VICTORY_RENDER_SCALE=0.5`, `960x540`) and avoiding the `1280x720` display-mode trap.
