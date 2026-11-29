@@ -691,6 +691,16 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // Keep the decoder ahead of GPU helpers when the title
+                    // falls behind. `VICTORY_XMA_PRIORITY=0` leaves it at normal.
+                    #[cfg(windows)]
+                    if std::env::var_os("VICTORY_XMA_PRIORITY").is_none_or(|v| v != "0") {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                        };
+                        // SAFETY: set the priority of this worker's own thread.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

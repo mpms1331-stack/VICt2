@@ -416,6 +416,15 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 /// its own time a frame beside 1,100-1,800 ms of "textures"): it waits.
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static DETILE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn detile_failures() -> u64 {
+    DETILE_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn clear_after_detile_failure(staging: &mut [u8]) {
+    staging.fill(0);
+}
 
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
@@ -440,8 +449,21 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let result = f(&mut read[..size]);
+        // Retaining a worker thread's largest temporary texture copy can
+        // keep hundreds of MiB committed after the corresponding staging
+        // texture has been evicted. Release that scratch only under the
+        // existing host-memory pressure signal, so normal streaming still
+        // reuses its buffer without per-texture allocation churn.
+        release_read_buffer_on_pressure(&mut read, crate::residency::host_memory_pressured());
+        result
     })
+}
+
+fn release_read_buffer_on_pressure(buffer: &mut Vec<u8>, critical: bool) {
+    if critical {
+        *buffer = Vec::new();
+    }
 }
 
 /// Whether a texture all of whose memory is mapped is read through the
@@ -1606,7 +1628,24 @@ impl Staging {
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
+                // A staging block may have held another texture before this
+                // one. Never upload stale pooled bytes after a decode failure.
+                // SAFETY: `data` maps the staging allocation of `bytes` bytes.
+                unsafe {
+                    clear_after_detile_failure(std::slice::from_raw_parts_mut(
+                        self.data,
+                        self.bytes as usize,
+                    ));
+                }
+                let failures = DETILE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                tracing::error!(
+                    ?e,
+                    mip,
+                    slice,
+                    failures,
+                    texture = ?self.layout.desc,
+                    "texture detile failed; cleared its upload staging data to avoid showing reused memory"
+                );
                 return;
             }
         }
@@ -2018,7 +2057,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 
 #[cfg(test)]
 mod title_memory_tests {
-    use super::with_title;
+    use super::{clear_after_detile_failure, release_read_buffer_on_pressure, with_title};
+
+    #[test]
+    fn a_failed_detile_clears_reused_staging_bytes() {
+        let mut staging = vec![0xa5; 4096];
+        clear_after_detile_failure(&mut staging);
+        assert!(staging.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn large_read_scratch_is_released_under_host_memory_pressure() {
+        let mut scratch = vec![0; 1024 * 1024];
+        let capacity = scratch.capacity();
+        release_read_buffer_on_pressure(&mut scratch, false);
+        assert_eq!(scratch.capacity(), capacity, "normal streaming should reuse scratch");
+        release_read_buffer_on_pressure(&mut scratch, true);
+        assert_eq!(scratch.capacity(), 0, "critical pressure should release retained scratch");
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

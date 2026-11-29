@@ -230,6 +230,30 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static CPU_US: AtomicU64 = AtomicU64::new(0);
+
+/// Count, active jobs, and accumulated worker-thread CPU time since the last
+/// diagnostic sample.
+pub(crate) fn worker_stats() -> (u64, u64, u64) {
+    (WORKERS.load(Ordering::Relaxed), ACTIVE.load(Ordering::Relaxed), CPU_US.swap(0, Ordering::Relaxed))
+}
+
+fn current_thread_cpu_us() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: this worker thread and four valid output pointers.
+    (unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } != 0)
+        .then(|| {
+            let ticks = |time: FILETIME| {
+                (u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)) / 10
+            };
+            ticks(user).saturating_add(ticks(kernel))
+        })
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -532,7 +556,13 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        let cpu_before = current_thread_cpu_us();
+                        ACTIVE.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                        if let (Some(before), Some(after)) = (cpu_before, current_thread_cpu_us()) {
+                            CPU_US.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -548,6 +578,7 @@ fn workers() -> bool {
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else {
+                WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
             }
         }

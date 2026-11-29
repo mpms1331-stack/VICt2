@@ -604,6 +604,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipeline worker count, active jobs, and CPU time used by pipeline jobs
+/// since the previous diagnostic sample.
+#[cfg(windows)]
+pub(crate) fn worker_stats() -> (u64, u64, u64) {
+    make::worker_stats()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

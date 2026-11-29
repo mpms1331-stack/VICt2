@@ -161,10 +161,22 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
+/// Current OS physical-memory and page-file commit headroom for periodic
+/// diagnostics. This is a sample, not an allocation guarantee.
+pub(crate) fn memory_headroom() -> Option<[u64; 2]> {
+    memory_status().map(|status| [status.ullAvailPhys, status.ullAvailPageFile])
+}
+
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
         || SHARED_PRESSURED.load(Ordering::Relaxed)
         || SHARED_CRITICAL.load(Ordering::Relaxed)
+}
+
+/// Host RAM or commit is under the once-per-second hysteresis guard. This
+/// excludes WDDM shared-memory pressure for CPU scratch-buffer trimming.
+pub(crate) fn host_memory_pressured() -> bool {
+    PRESSURED.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB), WDDM shared GPU

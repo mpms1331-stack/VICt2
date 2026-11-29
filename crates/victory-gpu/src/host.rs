@@ -8827,8 +8827,70 @@ struct Presenter {
 
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
+fn frame_time_bucket(micros: u64) -> usize {
+    if micros == 0 {
+        return 0;
+    }
+    if micros < 4 {
+        return micros as usize;
+    }
+    let exponent = (u64::BITS - 1 - micros.leading_zeros()) as usize;
+    let base = 1u64 << exponent;
+    let quarter = ((micros - base) / (base / 4)).min(3) as usize;
+    (exponent * 4 + quarter).min(255)
+}
+
+fn frame_time_upper_us(bucket: usize) -> u64 {
+    if bucket < 4 {
+        return bucket as u64;
+    }
+    let exponent = (bucket / 4) as u32;
+    let quarter = (bucket % 4 + 1) as u64;
+    let base = 1u64 << exponent;
+    base.saturating_add(base / 4 * quarter).saturating_sub(1)
+}
+
+fn frame_time_percentile(histogram: &[u64; 256], samples: u64, percentile: u64) -> Option<u64> {
+    if samples == 0 {
+        return None;
+    }
+    let target = samples.saturating_mul(percentile).div_ceil(100).max(1);
+    let mut seen = 0;
+    histogram.iter().enumerate().find_map(|(bucket, &count)| {
+        seen += count;
+        (seen >= target).then(|| frame_time_upper_us(bucket))
+    })
+}
+
+#[cfg(test)]
+mod frame_time_tests {
+    use super::{frame_time_bucket, frame_time_percentile, frame_time_upper_us};
+
+    #[test]
+    fn present_latency_histogram_reports_percentile_bounds() {
+        let mut histogram = [0; 256];
+        for micros in [10_000, 20_000, 40_000, 80_000] {
+            histogram[frame_time_bucket(micros)] += 1;
+        }
+        let p50 = frame_time_percentile(&histogram, 4, 50).unwrap();
+        let p95 = frame_time_percentile(&histogram, 4, 95).unwrap();
+        assert!(p50 >= 20_000 && p50 < 40_000);
+        assert!(p95 >= 80_000 && p95 < 100_000);
+        assert_eq!(frame_time_percentile(&histogram, 0, 95), None);
+
+        let tiny = [1, 2, 3, 4, 7];
+        for micros in tiny {
+            let bucket = frame_time_bucket(micros);
+            assert!(frame_time_upper_us(bucket) >= micros);
+        }
+    }
+}
+
 struct Meter {
     since: std::time::Instant,
+    last_present: Option<std::time::Instant>,
+    frame_times: [u64; 256],
+    frame_time_samples: u64,
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
@@ -8843,6 +8905,9 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
+            last_present: None,
+            frame_times: [0; 256],
+            frame_time_samples: 0,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
@@ -8863,6 +8928,12 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_present.replace(now) {
+            let micros = last.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            self.frame_times[frame_time_bucket(micros)] += 1;
+            self.frame_time_samples += 1;
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -8876,8 +8947,12 @@ impl Meter {
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+        let p50_ms = frame_time_percentile(&self.frame_times, self.frame_time_samples, 50).unwrap_or(0) as f64 / 1000.0;
+        let p95_ms = frame_time_percentile(&self.frame_times, self.frame_time_samples, 95).unwrap_or(0) as f64 / 1000.0;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        self.frame_times.fill(0);
+        self.frame_time_samples = 0;
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -8969,7 +9044,54 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            let interval_s = self.logged.elapsed().as_secs_f64().max(0.001);
             self.logged = std::time::Instant::now();
+            let (pipeline_workers, pipeline_active, pipeline_cpu_us) = crate::pipeline::worker_stats();
+            let pipeline_cpu_pct = if pipeline_workers == 0 {
+                0.0
+            } else {
+                pipeline_cpu_us as f64 / (pipeline_workers as f64 * interval_s * 1e6) * 100.0
+            };
+            let (upload_queued, upload_in_flight, upload_bytes) = crate::texture::ahead::queue_status();
+            tracing::info!(
+                pipeline_workers,
+                pipeline_active,
+                pipeline_waiting = crate::pipeline::making(),
+                pipeline_cpu_pct,
+                upload_queued,
+                upload_in_flight,
+                upload_bytes_mib = upload_bytes >> 20,
+                upload_failures = crate::texture::ahead::failure_count(),
+                detile_failures = crate::texture::detile_failures(),
+                "worker activity and copy-ahead texture queue"
+            );
+            let (shader_hits, shader_misses) = crate::shader_cache::counts();
+            let (shader_translations, shader_translation_us) = crate::shader_cache::translation_stats();
+            tracing::info!(
+                shader_hits,
+                shader_misses,
+                shader_translations,
+                shader_translation_ms = shader_translation_us as f64 / 1000.0,
+                "shader cache and translation totals since startup"
+            );
+            if let Some([local_budget, local_used, shared_budget, shared_used]) =
+                host().and_then(|host| host.video_memory())
+            {
+                tracing::info!(
+                    local_budget_mib = local_budget >> 20,
+                    local_used_mib = local_used >> 20,
+                    shared_budget_mib = shared_budget >> 20,
+                    shared_used_mib = shared_used >> 20,
+                    "WDDM GPU memory sample (all processes on the adapter)"
+                );
+            }
+            if let Some([physical_free, commit_free]) = crate::residency::memory_headroom() {
+                tracing::info!(
+                    physical_free_mib = physical_free >> 20,
+                    available_commit_mib = commit_free >> 20,
+                    "system memory headroom sample"
+                );
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -9057,7 +9179,7 @@ impl Meter {
                 );
             }
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                "{fps:.1} fps, {ms:.1} ms/frame (present p50 {p50_ms:.1}, p95 {p95_ms:.1} ms; {cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \

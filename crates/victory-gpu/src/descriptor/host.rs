@@ -432,6 +432,17 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
+/// Texture slots whose copy-ahead upload failed. Kept separate from the slot
+/// queue because an upload worker may report failure before the current pass
+/// has called `texture_slot_done`; the next queue pass retries after that
+/// completion bookkeeping has finished.
+struct AheadRetry {
+    heap: usize,
+    index: u32,
+}
+
+static AHEAD_RETRIES: Mutex<Vec<AheadRetry>> = Mutex::new(Vec::new());
+
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
 /// promote them out of the `neutral()` gray stand-in before sampling them.
@@ -1025,6 +1036,12 @@ impl TextureQueue {
         if self.same(index, write).is_some() {
             self.slots.remove(&index);
         }
+    }
+
+    /// A copy-ahead failure left a neutral slot. Queue it for the normal list
+    /// upload path on the next frame; `seen` keeps an already newer write.
+    fn retry_failed_ahead(&mut self, index: u32, frame: u64) {
+        self.written(index, frame, frame + 1, true);
     }
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
@@ -1843,7 +1860,27 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let own = std::ptr::from_ref(self) as usize;
+        let retries = {
+            let mut pending = AHEAD_RETRIES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mine = Vec::new();
+            let mut rest = Vec::with_capacity(pending.len());
+            for retry in pending.drain(..) {
+                if retry.heap == own {
+                    mine.push(retry);
+                } else {
+                    rest.push(retry);
+                }
+            }
+            *pending = rest;
+            mine
+        };
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for retry in retries {
+            if retry.index < self.count {
+                textures.retry_failed_ahead(retry.index, frame);
+            }
+        }
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
@@ -2325,9 +2362,13 @@ impl HostHeap {
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
-        job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        job.then(move |uploaded| {
+            if uploaded {
+                let flip = Flip { after: 0, heap, index, handle, key, late };
+                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            } else {
+                AHEAD_RETRIES.lock().unwrap_or_else(|e| e.into_inner()).push(AheadRetry { heap, index });
+            }
         });
     }
 
@@ -5526,6 +5567,17 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn failed_ahead_upload_requeues_a_removed_texture_slot() {
+        let mut queue = TextureQueue::default();
+        queue.written(7, 10, 10, false);
+        let (_, write) = queue.due(10, 1).pop().unwrap();
+        queue.done(7, write);
+        queue.retry_failed_ahead(7, 10);
+        assert!(queue.due(10, 1).is_empty());
+        assert_eq!(queue.due(11, 1).into_iter().map(|(index, _)| index).collect::<Vec<_>>(), [7]);
     }
 
     /// Slots held back for lack of room on the card are not handed out

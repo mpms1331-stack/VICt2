@@ -17,6 +17,10 @@ A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (
   * `VICTORY_POOL_BLOCK_MB=4` (4 MiB texture pool blocks) to cut trapped free holes in 4 GB VRAM without committed-resource fence stalls.
   * 4 Copy-Queue upload-ahead workers (`texture/ahead.rs`, 64 MiB in-flight, 24 MiB / 128-texture batches), `16,384`-slot scan window per pass, ~1.4 s retry cap on partially-mapped slots (`draw.rs`), `128 MiB / 35 ms` early pre-draw upload pass, and adaptive `VICTORY_MAP_THREADS=auto`.
 
+* **Texture churn, audio crackle & low-poly opening fixes (v5.3 patch):**
+  * **Pressure cap hysteresis (`resource.rs`):** `VICTORY_TEXTURE_PRESSURE_CAP` now turns on at `>= 92%` of the VRAM budget and off only below `85%`, instead of flipping every 250 ms at a single `90%` line. On 4 GB cards sitting at ~2.9/3.0 GB, textures were being made halved and then rebuilt at full size over and over (blurry/popping textures plus re-upload stalls).
+  * **XMA audio decoder priority (`audio.rs`):** the decoder thread now runs at `HIGHEST` priority, above the GPU helper threads (`ABOVE_NORMAL`) that preempted it when the GPU fell behind, which caused crackling and stutter. `VICTORY_XMA_PRIORITY=0` restores the old behaviour.
+  * **Launcher:** removed the v5.2 `VICTORY_PIPELINE_WORKERS=10` / `VICTORY_PIPELINE_LOWEST=0` overrides. They put 10 shader-compile threads level with the game's streaming thread on 6-core CPUs, which left low-poly characters and missing models in the opening. The built-in default (3/4 of logical CPUs, at most 8, at `LOWEST` priority) applies again.
 * **16 GB RAM post-scene OOM crash fix & faster first-world load (v5.2 patch):**
   * **WDDM `SHARED` GPU memory pressure guard (`residency.rs`, `host.rs`):** tracks WDDM `SHARED` GPU memory usage (`80%` pressured / `88%` critical) alongside OS commit so 16 GB RAM systems (8 GB WDDM shared cap) flush retired buffers immediately (`bury_lag=0`), trim scratch/staging/snapshot pools, and retry `E_OUTOFMEMORY` (`0x8007000E`) preludes instead of crashing after scene transitions ([#4](https://github.com/vix0e0e/VIctory-LITE/issues/4)).
   * **Smaller shadow windows (`Play-4GB-VRAM.cmd`):** `VICTORY_WINDOW_KB=512`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_WINDOW_IDLE_MS=2000` cut `shadow_live_mb` spikes by 1.5–2+ GB across scene cuts.
@@ -57,6 +61,12 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 ```powershell
 .\target\release\victory.exe shaders "$env:VICTORY_GAME_DIR"
 ```
+
+## Runtime diagnostics and repeatable comparisons
+
+The window caption reports FPS, average frame time and draws per frame. Runtime logs add present-frame p50/p95, submission and GPU wait time, pipeline worker count/activity/CPU time, and shader-cache hits/misses plus cumulative shader translation time. Every five seconds the GPU log also samples copy-ahead queue depth and bytes, texture upload/detile failures, WDDM adapter local/shared memory use, and Windows physical/commit headroom. WDDM usage is adapter-wide (all processes), while process-level measurements should be taken separately.
+
+For an A/B comparison, use the same release build settings, game version, save, display mode, scene route and cache state; run one cold-cache pair and one warm-cache pair, and compare multiple steady-state intervals after the opening load. Keep the runtime log and note the GPU driver, resolution and launcher options with each run. This checkout does not include game files or a benchmark scene, so FPS and memory claims need measurements from the user's own authorized game copy.
 
 ## Troubleshooting
 

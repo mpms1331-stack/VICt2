@@ -52,19 +52,41 @@ pub(crate) struct Job {
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    then: Mutex<Completion>,
+}
+
+type Callback = Box<dyn FnOnce(bool) + Send>;
+
+/// A job's callbacks and whether the GPU copy completed successfully.
+#[derive(Default)]
+struct Completion {
+    result: Option<bool>,
+    callbacks: Option<Vec<Callback>>,
+}
+
+impl Completion {
+    fn register(&mut self, callback: Callback) -> Option<(Callback, bool)> {
+        if let Some(result) = self.result {
+            Some((callback, result))
+        } else {
+            self.callbacks.get_or_insert_with(Vec::new).push(callback);
+            None
+        }
+    }
+
+    fn resolve(&mut self, result: bool) -> Vec<Callback> {
+        debug_assert!(self.result.is_none(), "upload job completed more than once");
+        self.result = Some(result);
+        self.callbacks.take().unwrap_or_default()
+    }
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
-    pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
-                f();
-            }
+    /// Calls `f` when the copy has run, with whether it completed.
+    pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
+        let ready = self.then.lock().unwrap_or_else(|e| e.into_inner()).register(Box::new(f));
+        if let Some((callback, result)) = ready {
+            callback(result);
         }
     }
 }
@@ -83,9 +105,31 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+static FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Reserves queued upload bytes without allowing concurrent claimers to
+/// oversubscribe the copy-ahead budget. One texture larger than the budget is
+/// still allowed when it is the only upload in flight.
+fn try_reserve_bytes(bytes: &AtomicU64, amount: u64, budget: u64) -> bool {
+    if amount == 0 {
+        return false;
+    }
+    let mut current = bytes.load(Relaxed);
+    loop {
+        let Some(next) = current.checked_add(amount) else { return false };
+        if current >= budget || (current != 0 && next > budget) {
+            return false;
+        }
+        match bytes.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
@@ -136,11 +180,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };
+    if !try_reserve_bytes(&BYTES, staging.read as u64, most) {
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
+    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Completion::default()) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -151,7 +198,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push_back(job.clone());
+    QUEUED.fetch_add(1, Relaxed);
+    drop(queue);
     QUEUE.1.notify_one();
 }
 
@@ -209,10 +259,27 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
+            let mut started = 0;
             for n in 0..4 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                let worker = match Worker::new(&host.device, queue.clone()) {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        tracing::warn!(worker = n, error = %error, "copy-ahead worker creation stopped");
+                        break;
+                    }
+                };
+                match std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()) {
+                    Ok(_) => started += 1,
+                    Err(error) => {
+                        tracing::warn!(worker = n, error = %error, "copy-ahead worker startup stopped");
+                        break;
+                    }
+                }
             }
+            if started == 0 {
+                return None;
+            }
+            tracing::info!(workers = started, requested = 4, "copy-ahead workers ready");
             Some(Queue(queue))
         })
         .as_ref()
@@ -228,6 +295,23 @@ struct Worker {
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FenceProgress {
+    Pending,
+    Complete,
+    DeviceRemoved,
+}
+
+fn fence_progress(completed: u64, value: u64) -> FenceProgress {
+    if completed == u64::MAX {
+        FenceProgress::DeviceRemoved
+    } else if completed >= value {
+        FenceProgress::Complete
+    } else {
+        FenceProgress::Pending
+    }
+}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
@@ -257,12 +341,13 @@ impl Worker {
                     bytes += job.staging.read as u64;
                     jobs.push(job);
                 }
+                QUEUED.fetch_sub(jobs.len(), Relaxed);
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(e) => fail(jobs, &e),
             }
-            finish(jobs);
         }
     }
 
@@ -280,11 +365,60 @@ impl Worker {
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
         }
-        Ok(())
+        self.signal_and_wait(value)
+    }
+
+    /// Keep the jobs and their staging resources alive until the submitted
+    /// copy is known complete. A queue signal can fail after the command list
+    /// has already been submitted, and a failed null-event wait registration
+    /// does not prove that the fence was reached.
+    fn signal_and_wait(&self, value: u64) -> windows::core::Result<()> {
+        let mut reported_signal_error = false;
+        loop {
+            // SAFETY: the queue and fence are this worker's, and `value`
+            // advances once for each submission on this queue.
+            if let Err(error) = unsafe { self.queue.Signal(&self.fence, value) } {
+                // SAFETY: this is the fence owned by this worker.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                match fence_progress(completed, value) {
+                    FenceProgress::Complete => return Ok(()),
+                    FenceProgress::DeviceRemoved => return Err(error),
+                    FenceProgress::Pending => {
+                        if !reported_signal_error {
+                            tracing::warn!(error = %error, value, "copy queue signal failed after submission; retrying while retaining upload resources");
+                            reported_signal_error = true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        // With a null event, SetEventOnCompletion blocks until this value is
+        // reached. If its registration fails, poll the fence instead of
+        // treating the still-running copy as failed and retrying its texture.
+        // SAFETY: a valid fence value; the null event requests a blocking wait.
+        match unsafe {
+            self.fence
+                .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+        } {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                tracing::warn!(error = %error, value, "copy fence wait failed; polling completion before releasing upload resources");
+                loop {
+                    // SAFETY: this is the fence owned by this worker.
+                    let completed = unsafe { self.fence.GetCompletedValue() };
+                    match fence_progress(completed, value) {
+                        FenceProgress::Complete => return Ok(()),
+                        FenceProgress::DeviceRemoved => return Err(error),
+                        FenceProgress::Pending => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -314,7 +448,7 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
+/// The jobs' copies have run and the queue/fence completed successfully.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
@@ -339,20 +473,51 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
-        }
+        complete(job, true);
     }
-    // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
-    // their `FLIPS` entries so `drain()` observes every flip ready to apply.
-    {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
-        LANDED.notify_all();
-    }
+    landed(&jobs);
     crate::descriptor::host::flip_now();
+}
+
+/// A failed copy must leave the texture eligible for the command-list upload
+/// path. In particular, do not mark its staging data uploaded or run the
+/// descriptor-flip callbacks that would expose an unfilled texture.
+fn fail(jobs: Vec<Arc<Job>>, error: &windows::core::Error) {
+    let failures = FAILURES.fetch_add(jobs.len() as u64, Relaxed) + jobs.len() as u64;
+    tracing::warn!(jobs = jobs.len(), total_failed = failures, error = %error,
+        "copy-ahead texture upload failed; keeping slots on the neutral texture for retry");
+    for job in &jobs {
+        job.staging.dirty.store(true, Relaxed);
+        job.copy.ahead.store(LISTED, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        complete(job, false);
+    }
+    landed(&jobs);
+}
+
+fn complete(job: &Job, result: bool) {
+    let callbacks = job.then.lock().unwrap_or_else(|e| e.into_inner()).resolve(result);
+    for callback in callbacks {
+        callback(result);
+    }
+}
+
+fn landed(jobs: &[Arc<Job>]) {
+    // Remove jobs only after their callbacks have queued any descriptor flips
+    // or retry notices, so drain() observes all completion work.
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+    LANDED.notify_all();
+}
+
+/// A small snapshot for the periodic runtime diagnostics.
+pub(crate) fn queue_status() -> (usize, usize, u64) {
+    (QUEUED.load(Relaxed), IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire), BYTES.load(Relaxed))
+}
+
+pub(crate) fn failure_count() -> u64 {
+    FAILURES.load(Relaxed)
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -369,6 +534,61 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fence_progress_only_releases_resources_after_completion_or_removal() {
+        assert_eq!(fence_progress(6, 7), FenceProgress::Pending);
+        assert_eq!(fence_progress(7, 7), FenceProgress::Complete);
+        assert_eq!(fence_progress(8, 7), FenceProgress::Complete);
+        assert_eq!(fence_progress(u64::MAX, 7), FenceProgress::DeviceRemoved);
+    }
+
+    #[test]
+    fn failed_completion_runs_waiters_as_failed_and_late_waiters_see_failure() {
+        let mut completion = Completion::default();
+        let (sent, received) = std::sync::mpsc::channel();
+        assert!(completion.register(Box::new(move |ok| sent.send(ok).unwrap())).is_none());
+        for callback in completion.resolve(false) {
+            callback(false);
+        }
+        assert!(!received.recv().unwrap());
+        let (sent, received) = std::sync::mpsc::channel();
+        let (callback, result) = completion.register(Box::new(move |ok| sent.send(ok).unwrap())).unwrap();
+        callback(result);
+        assert!(!received.recv().unwrap());
+    }
+
+    #[test]
+    fn byte_reservation_is_bounded_and_releases_for_retries() {
+        let bytes = AtomicU64::new(0);
+        assert!(try_reserve_bytes(&bytes, 7, 10));
+        assert!(!try_reserve_bytes(&bytes, 4, 10));
+        assert_eq!(bytes.load(Relaxed), 7);
+        bytes.fetch_sub(7, Relaxed);
+        assert!(try_reserve_bytes(&bytes, 12, 10), "one oversized texture may make progress alone");
+        assert!(!try_reserve_bytes(&bytes, 1, 10));
+        assert_eq!(bytes.load(Relaxed), 12);
+    }
+
+    #[test]
+    fn concurrent_byte_reservations_do_not_oversubscribe() {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(std::sync::Barrier::new(17));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let bytes = bytes.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    try_reserve_bytes(&bytes, 4, 16)
+                })
+            })
+            .collect();
+        gate.wait();
+        let reserved = workers.into_iter().map(|worker| worker.join().unwrap()).filter(|&reserved| reserved).count();
+        assert_eq!(reserved, 4);
+        assert_eq!(bytes.load(Relaxed), 16);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
@@ -396,8 +616,8 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
-        job.then(move || told.send(1).unwrap());
-        same.then(move || also.send(2).unwrap());
+        job.then(move |_| told.send(1).unwrap());
+        same.then(move |_| also.send(2).unwrap());
         send(&job);
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
@@ -470,7 +690,7 @@ mod tests {
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
-        job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        job.then(move |_| flag.store(true, std::sync::atomic::Ordering::Release));
         send(&job);
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");

@@ -143,8 +143,9 @@ rem --- Pipeline, Submission & Non-RT GPU Stability ---
 if not defined VICTORY_NO_WATCHDOG set "VICTORY_NO_WATCHDOG=1"
 if not defined VICTORY_BVH_MISS set "VICTORY_BVH_MISS=1"
 if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=5000"
-if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=10"
-if not defined VICTORY_PIPELINE_LOWEST set "VICTORY_PIPELINE_LOWEST=0"
+rem Pipeline workers: left to the built-in default (3/4 of logical CPUs, at most 8,
+rem at LOWEST priority). Forcing 10 workers level with the title's streaming thread
+rem starved it on 6-core CPUs: low-poly characters and missing models in the opening.
 if not defined VICTORY_DYNAMIC_SLOTS set "VICTORY_DYNAMIC_SLOTS=524288"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
