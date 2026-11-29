@@ -52,6 +52,10 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 .\Play-4GB-VRAM.cmd
 # Or on 8 GB RAM systems (with a 32-40 GB SSD pagefile):
 .\Play-4GB-VRAM.cmd 8gb
+# 16 GB RAM systems still sitting above 10 GB (S1 profile, see docs/PLAN-RAM-10GB.md):
+.\Play-4GB-VRAM.cmd 10gb
+# same thing as a standalone wrapper:
+.\Play-10GB-RAM.cmd
 ```
 
 **First launch (cold shader cache):** On a new PC, `%LOCALAPPDATA%\VIctory\cache-pareto` starts empty. The first launch translates and compiles shaders on the fly, which can show a **black screen (or missing bodies while audio/subtitles play) for several minutes** until Mesh Shaders finish compiling. Subsequent launches reuse the cache immediately. To precompile shaders ahead of time:

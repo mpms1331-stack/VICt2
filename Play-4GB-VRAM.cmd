@@ -11,6 +11,26 @@ if /i "%~1"=="8gb" (
   if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
 )
 
+if /i "%~1"=="10gb" (
+  echo [VIctory LITE] 10 GB RAM profile active (S1, experimental - docs/PLAN-RAM-10GB.md).
+  if not defined VICTORY_WINDOW_KB set "VICTORY_WINDOW_KB=256"
+  if not defined VICTORY_WINDOW_TAILS set "VICTORY_WINDOW_TAILS=1"
+  if not defined VICTORY_WINDOW_IDLE_MS set "VICTORY_WINDOW_IDLE_MS=1500"
+  if not defined VICTORY_KEEP_FREED set "VICTORY_KEEP_FREED=0"
+  if not defined VICTORY_BURY_LAG set "VICTORY_BURY_LAG=4"
+  if not defined VICTORY_TEXTURE_STAGE_MB set "VICTORY_TEXTURE_STAGE_MB=96"
+  if not defined VICTORY_STAGING_SPARES set "VICTORY_STAGING_SPARES=1"
+  if not defined VICTORY_POOL_IDLE_BLOCKS set "VICTORY_POOL_IDLE_BLOCKS=2"
+  if not defined VICTORY_RIPE_BLOCKS set "VICTORY_RIPE_BLOCKS=0"
+  if not defined VICTORY_POOL_BLOCK_MB set "VICTORY_POOL_BLOCK_MB=8"
+  if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
+  if not defined VICTORY_SNAPSHOT_POOL_MB set "VICTORY_SNAPSHOT_POOL_MB=64"
+  if not defined VICTORY_SCRATCH_SPARE_MB set "VICTORY_SCRATCH_SPARE_MB=16"
+  if not defined VICTORY_EXACT_TRIM set "VICTORY_EXACT_TRIM=1"
+  if not defined VICTORY_DSTORAGE_RAM_ACCOUNTING set "VICTORY_DSTORAGE_RAM_ACCOUNTING=1"
+  if not defined VICTORY_LIBRARY_IDLE_MS set "VICTORY_LIBRARY_IDLE_MS=5000"
+)
+
 set "saved_cfg=%~dp0.victory-game-dir.txt"
 if not defined VICTORY_GAME_DIR if exist "%saved_cfg%" (
   set /p "VICTORY_GAME_DIR="<"%saved_cfg%"

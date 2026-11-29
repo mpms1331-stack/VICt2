@@ -210,7 +210,7 @@ Marge de sécurité visée : **≥ 1,5 Go** de RAM libre sur 16 Go pendant le je
 
 ### S1 — Profil `10gb` (1–2 jours, sans recompilation)
 
-Ajouter un profil au launcher existant (`Play-4GB-VRAM.cmd`), sur le modèle du bloc `8gb` :
+Le profil est disponible **dès maintenant** sous deux formes : `Play-10GB-RAM.cmd` (wrapper autonome) et le bloc `10gb` ajouté à `Play-4GB-VRAM.cmd` (`.\Play-4GB-VRAM.cmd 10gb`). Les valeurs ci-dessous sont celles des deux fichiers :
 
 ```bat
 if /i "%~1"=="10gb" (
@@ -220,7 +220,7 @@ if /i "%~1"=="10gb" (
   if not defined VICTORY_WINDOW_IDLE_MS     set "VICTORY_WINDOW_IDLE_MS=1500"
   if not defined VICTORY_KEEP_FREED         set "VICTORY_KEEP_FREED=0"
   if not defined VICTORY_STAGING_SPARES     set "VICTORY_STAGING_SPARES=1"
-  if not defined VICTORY_POOL_IDLE_BLOCKS   set "VICTORY_POOL_IDLE_BLOCKS=0"
+  if not defined VICTORY_POOL_IDLE_BLOCKS   set "VICTORY_POOL_IDLE_BLOCKS=2"
   if not defined VICTORY_RIPE_BLOCKS        set "VICTORY_RIPE_BLOCKS=0"
   if not defined VICTORY_TEXTURE_STAGE_MB   set "VICTORY_TEXTURE_STAGE_MB=96"
   if not defined VICTORY_SNAPSHOT_POOL_MB   set "VICTORY_SNAPSHOT_POOL_MB=64"
@@ -240,7 +240,7 @@ Puis tester, **une variable à la fois**, dans cet ordre de gain attendu :
 | **R1.2** | `WINDOW_IDLE_MS=1500`, `KEEP_FREED=0` | éviction plus tôt des fenêtres non référencées | **−0,3 à −0,6 Go** | recopies si la scène revient (pop-in) |
 | **R1.3** | `WINDOW_KB=128` (si R1.1 gagne) | grille encore plus fine | −0,2 à −0,4 Go | ~2× plus d'objets D3D12 ; à mesurer |
 | **R1.4** | `TEXTURE_STAGE_MB=96`, `STAGING_SPARES=1` | staging par frame réduit, moins de blocs gardés | **−0,4 à −0,8 Go** | textures en retard (pop-in) |
-| **R1.5** | `RIPE_BLOCKS=0`, `POOL_IDLE_BLOCKS=0` | pas de blocs « mûrs » d'avance, pas de blocs vides gardés | **−0,3 à −0,6 Go** | possibles à-coups au streaming |
+| **R1.5** | `RIPE_BLOCKS=0`, `POOL_IDLE_BLOCKS=2` (2 = minimum imposé par `pool.rs`) | pas de blocs « mûrs » d'avance, pas de blocs vides gardés | **−0,3 à −0,6 Go** | possibles à-coups au streaming |
 | **R1.6** | `POOL_BLOCK_MB=8` | blocs de 8 Mo au lieu de 64 : moins de trous | −0,1 à −0,2 Go | plus d'allocations |
 | **R1.7** | `LIBRARY_IDLE_MS=5000` | pages de la librairie rendues plus tôt | **−0,4 à −1,0 Go** | rechargements de pipelines (stutter) |
 | **R1.8** | `SNAPSHOT_POOL_MB=64`, `SCRATCH_SPARE_MB=16`, `SEND_SPARE_MB=16` | pools idle réduits | −0,15 à −0,3 Go | aucun identifié |
