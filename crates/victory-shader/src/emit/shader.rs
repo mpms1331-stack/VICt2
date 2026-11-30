@@ -61,6 +61,22 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Root slots in [`ROOT_CBV_SPACE`] reserved for Mesh-to-Compute emulation
+/// (`emulate_mesh`): vertex output buffer, index output buffer, per-primitive
+/// (`PSG1`) output buffer, and slice metadata buffer.
+pub const SLOT_MESH_VERTS: u8 = 251;
+/// See [`SLOT_MESH_VERTS`].
+pub const SLOT_MESH_INDICES: u8 = 250;
+/// See [`SLOT_MESH_VERTS`].
+pub const SLOT_MESH_PRIMS: u8 = 249;
+/// See [`SLOT_MESH_VERTS`]: slice header `{ base_vert_bytes, base_prim_idx, base_prim_bytes, group_count_x }`.
+pub const SLOT_MESH_META: u8 = 248;
+/// Root UAV in [`ROOT_CBV_SPACE`] holding a 32-bit spinlock hash table for
+/// software 64-bit typed image atomics when the host lacks `OPTIONS9`/`OPTIONS11`
+/// hardware Int64 typed/heap atomics. Lazily allocated only if used.
+pub const SLOT_ATOMIC64_LOCKS: u8 = 247;
+/// Number of 32-bit lock words in the [`SLOT_ATOMIC64_LOCKS`] buffer (power of two).
+pub const ATOMIC64_LOCK_WORDS: u32 = 65_536;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

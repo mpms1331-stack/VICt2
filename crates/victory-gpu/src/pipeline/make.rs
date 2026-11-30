@@ -388,6 +388,8 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Number of non-screen workers currently compiling a pipeline.
+    active_non_screen: usize,
 }
 
 impl Queue {
@@ -398,6 +400,7 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            active_non_screen: 0,
         }
     }
 
@@ -476,10 +479,56 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+/// Maximum concurrent non-screen PSO compilations allowed during active gameplay
+/// (frames > 0 with a small queue). Loading bursts still use all spawned workers.
+/// Disable dynamic throttling with `VICTORY_PIPELINE_DYNAMIC=0` or tune via
+/// `VICTORY_PIPELINE_GAMEPLAY_WORKERS`.
+fn gameplay_active_budget(max_workers: usize) -> usize {
+    if std::env::var_os("VICTORY_PIPELINE_DYNAMIC").is_some_and(|v| v == "0") {
+        return max_workers;
+    }
+    if let Some(asked) = std::env::var("VICTORY_PIPELINE_GAMEPLAY_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return asked.clamp(1, max_workers.max(1));
+    }
+    let narrow = crate::cores::topology().narrow_p_cores();
+    let intel = crate::host::host().is_some_and(|h| h.caps().is_intel());
+    if narrow || intel {
+        2.min(max_workers.max(1))
+    } else {
+        max_workers.max(1)
+    }
+}
+
+fn active_budget_now(max_workers: usize, gameplay_budget: usize) -> usize {
+    if crate::residency::critical_commit() {
+        return 1;
+    }
+    if gameplay_budget >= max_workers {
+        return max_workers;
+    }
+    // During initial boot (frame 0) or large loading bursts (>= 32 queued PSOs),
+    // allow all E-core workers to drain the queue quickly.
+    if crate::frame::current() == 0 || WAITING.load(Ordering::Relaxed) >= 32 {
+        max_workers
+    } else {
+        gameplay_budget
+    }
+}
+
+fn next(screens_only: bool, max_workers: usize, gameplay_budget: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if !screens_only && queue.active_non_screen >= active_budget_now(max_workers, gameplay_budget) {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
+            if !screens_only {
+                queue.active_non_screen += 1;
+            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -506,14 +555,30 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let limited_ram = crate::residency::limited_host_ram();
+        let topo = crate::cores::topology();
+        let workers = if asked.is_some() || !topo.narrow_p_cores() {
+            worker_count_for(
+                asked,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+                limited_ram,
+            )
+        } else {
+            topo.recommended_pipeline_workers(limited_ram).0
+        };
+        let gameplay_budget = gameplay_active_budget(workers);
+        let steer_e_cores = topo.is_hybrid();
+        let use_eco_qos = topo.narrow_p_cores() || crate::host::host().is_some_and(|h| h.caps().is_intel());
+        tracing::info!(
+            workers,
+            gameplay_budget,
+            e_cores = steer_e_cores,
+            eco_qos = use_eco_qos,
+            "pipeline workers"
         );
-        tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -530,12 +595,26 @@ fn workers() -> bool {
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    if !screens_only {
+                        if steer_e_cores {
+                            crate::cores::keep_on_efficiency_cores("victory-pipelines");
+                        }
+                        if use_eco_qos {
+                            crate::cores::set_eco_qos(true);
+                        }
+                    }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(screens_only, workers, gameplay_budget);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let was_slow = p.was_slow.load(Ordering::Relaxed);
+                        if !screens_only || was_slow {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            if !screens_only {
+                                queue.active_non_screen = queue.active_non_screen.saturating_sub(1);
+                            }
+                            if was_slow {
+                                queue.slow_now = queue.slow_now.saturating_sub(1);
+                            }
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {

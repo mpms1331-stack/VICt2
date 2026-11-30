@@ -106,6 +106,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let most = if crate::residency::critical_commit() {
         16 << 20
+    } else if crate::residency::constrained_uma() {
+        32 << 20
     } else if crate::residency::limited_host_ram() {
         64 << 20
     } else {

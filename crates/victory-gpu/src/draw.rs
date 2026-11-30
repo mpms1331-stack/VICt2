@@ -1887,6 +1887,19 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_ATOMIC64_LOCKS {
+                    if let Some(va) = crate::host::host().and_then(|h| h.atomic64_locks_va()) {
+                        // SAFETY: an open list; the lock buffer lives as long as Host.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, va);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, va);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
                     _ => {

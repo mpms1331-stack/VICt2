@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+pub mod caps;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

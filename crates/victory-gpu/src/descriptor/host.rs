@@ -1494,13 +1494,23 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let twins = raw_twins() && fits(2 * RAW_TWINS);
+        let view_cap = host.caps().recommended_view_cap;
+        let allow_twins = raw_twins() && view_cap.is_none_or(|cap| cap >= 2 * RAW_TWINS);
+        let twins = allow_twins && fits(2 * RAW_TWINS);
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
         // (The twins lie past the null slot.)
         let views = if twins {
             RAW_TWINS
+        } else if let Some(cap) = view_cap {
+            if fits(cap) {
+                cap
+            } else if cap > PORTABLE_VIEWS && fits(PORTABLE_VIEWS) {
+                PORTABLE_VIEWS
+            } else {
+                cap.min(PORTABLE_VIEWS)
+            }
         } else if fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
@@ -1509,6 +1519,7 @@ pub(crate) fn probe_view_limit() {
         tracing::info!(
             views,
             raw_twins = twins,
+            view_cap = ?view_cap,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
@@ -1542,6 +1553,9 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(DYNAMIC << 2)
     });
+    if null > 0 && null < 750_000 {
+        return (null / 4).clamp(1 << 15, DYNAMIC);
+    }
     if null < PORTABLE_VIEWS {
         return DYNAMIC;
     }

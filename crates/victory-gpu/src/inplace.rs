@@ -86,15 +86,40 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        if let Ok(raw) = std::env::var("VICTORY_INPLACE") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                return trimmed.parse().unwrap_or(0);
+            }
+        }
+        // On Cache-Coherent UMA (e.g. Intel Iris Xe), stage 1 opens committed
+        // private-memory windows outside title buffers in place (zero-copy) and
+        // stays compatible with late-wait. Set VICTORY_INPLACE=0 to disable.
+        if crate::host::host().is_some_and(|h| h.uma_optimizations() && h.is_cache_coherent_uma()) {
+            tracing::info!(
+                "cache-coherent UMA detected: defaulting VICTORY_INPLACE=1 (zero-copy private windows; set VICTORY_INPLACE=0 to disable)"
+            );
+            1
+        } else {
+            0
+        }
+    })
 }
 
 /// The most title memory in place at once, in bytes
-/// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
-/// memory, also those the title never touched.
+/// (`VICTORY_INPLACE_MB`, 4096 on discrete / >18 GiB hosts, 1024 on 16 GB UMA):
+/// opening locks the pages into the PC's memory, also those the title never touched.
 fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
+    *MOST.get_or_init(|| {
+        let default_mb = if crate::residency::constrained_uma() { 1024 } else { 4096 };
+        std::env::var("VICTORY_INPLACE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default_mb)
+            << 20
+    })
 }
 
 /// In place now: windows and their bytes, title buffers and their bytes;

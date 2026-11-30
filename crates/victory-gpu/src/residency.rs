@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -97,37 +97,86 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+pub(crate) fn constrained_uma() -> bool {
+    crate::host::host().is_some_and(|h| h.caps().constrained_uma)
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+    next_pressure_for(was, physical, commit, false)
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, constrained_uma: bool) -> bool {
+    if constrained_uma {
+        // 16 GB UMA hosts (e.g. Intel Iris Xe) routinely hold 11-13 GiB committed
+        // across Windows + title + shared GPU allocations. Using the 32 GB desktop
+        // 3-5 GiB / 4-6 GiB thresholds keeps pressure stuck permanently true and
+        // starves streaming, while letting free RAM drop below 2 GiB risks OOM.
+        if was {
+            physical < 3 * GIB || commit < 3584 * MIB
+        } else {
+            physical <= 2 * GIB || commit <= 2560 * MIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
     }
 }
 
+/// Selects the effective WDDM GPU memory `(budget, used)` pair to monitor for
+/// shared/UMA pressure. On discrete GPUs, `NON_LOCAL` (`shared_*`) tracks host
+/// RAM backing GPU allocations. On UMA adapters (e.g. Intel Iris Xe), DXGI
+/// reports `shared_budget == 0` and places the entire WDDM shared GPU memory
+/// budget inside `LOCAL` (`local_*`).
+fn effective_gpu_shared_usage(local_budget: u64, local_used: u64, shared_budget: u64, shared_used: u64) -> (u64, u64) {
+    if shared_budget == 0 && local_budget > 0 {
+        (local_budget, local_used)
+    } else {
+        (shared_budget, shared_used)
+    }
+}
+
 fn next_shared_pressure(was_pressured: bool, was_critical: bool, shared_budget: u64, shared_used: u64) -> (bool, bool) {
-    if shared_budget == 0 {
+    next_shared_pressure_for(was_pressured, was_critical, shared_budget, shared_used, false)
+}
+
+fn next_shared_pressure_for(
+    was_pressured: bool,
+    was_critical: bool,
+    budget: u64,
+    used: u64,
+    constrained_uma: bool,
+) -> (bool, bool) {
+    if budget == 0 {
         return (false, false);
     }
-    let pct = (u128::from(shared_used) * 100 / u128::from(shared_budget)) as u64;
-    let critical = if was_critical { pct >= 82 } else { pct >= 88 };
-    let pressured = critical || if was_pressured { pct >= 72 } else { pct >= 80 };
+    let pct = (u128::from(used) * 100 / u128::from(budget)) as u64;
+    let (crit_hold, crit_enter, soft_hold, soft_enter) = if constrained_uma {
+        (78, 85, 68, 75)
+    } else {
+        (82, 88, 72, 80)
+    };
+    let critical = if was_critical { pct >= crit_hold } else { pct >= crit_enter };
+    let pressured = critical || if was_pressured { pct >= soft_hold } else { pct >= soft_enter };
     (pressured, critical)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
-    if let Some([_, _, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
+    let uma_16gb = constrained_uma();
+    if let Some([local_budget, local_used, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
+        let (eff_budget, eff_used) = effective_gpu_shared_usage(local_budget, local_used, shared_budget, shared_used);
         let was_sp = SHARED_PRESSURED.load(Ordering::Relaxed);
         let was_sc = SHARED_CRITICAL.load(Ordering::Relaxed);
-        let (sp, sc) = next_shared_pressure(was_sp, was_sc, shared_budget, shared_used);
+        let (sp, sc) = next_shared_pressure_for(was_sp, was_sc, eff_budget, eff_used, uma_16gb);
         SHARED_PRESSURED.store(sp, Ordering::Relaxed);
         SHARED_CRITICAL.store(sc, Ordering::Relaxed);
         if sc && !was_sc {
             tracing::warn!(
-                shared_mb = shared_used >> 20,
-                shared_budget_mb = shared_budget >> 20,
-                "WDDM shared GPU memory critical (>=85%): trimming pools and flushing retired buffers"
+                used_mb = eff_used >> 20,
+                budget_mb = eff_budget >> 20,
+                uma_local_fallback = (shared_budget == 0 && local_budget > 0),
+                "WDDM GPU memory critical: trimming pools and flushing retired buffers"
             );
         }
     }
@@ -135,7 +184,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = PRESSURED.load(Ordering::Relaxed);
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, uma_16gb);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -144,6 +193,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                constrained_uma = uma_16gb,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -216,6 +266,28 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn constrained_uma_uses_16gb_hysteresis_and_local_budget_fallback() {
+        // 16 GB UMA should stay unpressured at 3 GiB free RAM / 3.5 GiB commit.
+        assert!(!next_pressure_for(false, 3 * GIB, 3584 * MIB, true));
+        // Enters pressure at <= 2 GiB free RAM or <= 2.5 GiB commit.
+        assert!(next_pressure_for(false, 2 * GIB, 5 * GIB, true));
+        assert!(next_pressure_for(false, 4 * GIB, 2560 * MIB, true));
+        // Must recover above 3 GiB RAM and 3.5 GiB commit.
+        assert!(next_pressure_for(true, 2560 * MIB, 4 * GIB, true));
+        assert!(!next_pressure_for(true, 3 * GIB, 3584 * MIB, true));
+
+        // On Iris Xe UMA, DXGI reports shared_budget = 0 and puts the ~8 GiB budget in local.
+        let (budget, used) = effective_gpu_shared_usage(8 * GIB, 6 * GIB, 0, 0);
+        assert_eq!((budget, used), (8 * GIB, 6 * GIB));
+        // 75% on constrained UMA enters soft pressure; 85% enters critical.
+        assert_eq!(next_shared_pressure_for(false, false, budget, used, true), (true, false));
+        assert_eq!(next_shared_pressure_for(false, false, 8 * GIB, 7 * GIB, true), (true, true));
+        // Discrete GPU still uses NON_LOCAL when shared_budget > 0.
+        assert_eq!(effective_gpu_shared_usage(12 * GIB, 11 * GIB, 16 * GIB, 4 * GIB), (16 * GIB, 4 * GIB));
+        assert_eq!(next_shared_pressure(false, false, 16 * GIB, 4 * GIB), (false, false));
     }
 
     #[test]

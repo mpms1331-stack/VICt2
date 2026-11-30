@@ -172,7 +172,24 @@ struct Card {
 /// range holds its piece (before: never).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        if let Some(v) = std::env::var_os("VICTORY_CARD_BUFFERS") {
+            return v != "0";
+        }
+        // On UMA (e.g. Intel Iris Xe), `DEFAULT` heaps and `CUSTOM WRITE_BACK L0`
+        // share the same physical RAM and LLC. Keeping dual-side Card buffers +
+        // "before" twins duplicates buffers 2-3x and burns GPU/CPU diff bandwidth
+        // with no PCIe latency advantage.
+        let uma_off = crate::host::host().is_some_and(|h| h.uma_optimizations());
+        if uma_off {
+            tracing::info!(
+                "UMA detected: disabling dual-side card buffer copies by default (set VICTORY_CARD_BUFFERS=1 to force)"
+            );
+            false
+        } else {
+            true
+        }
+    })
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -228,11 +245,15 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let max_mb_env = env_mb("VICTORY_CARD_BUFFERS_MB");
+        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
+            max_mb_env,
         );
+        if max_mb_env.is_none() && crate::residency::constrained_uma() {
+            max_bytes = max_bytes.min(256 << 20);
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;

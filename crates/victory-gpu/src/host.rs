@@ -57,10 +57,15 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Detected D3D12/DXGI hardware capabilities and active compatibility paths.
+    pub(crate) caps: crate::caps::GpuCaps,
     /// 1-descriptor shader-visible fallback heaps bound when a command list
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Lazily allocated 256 KiB zeroed UAV buffer for software 64-bit typed
+    /// image atomic emulation (`SLOT_ATOMIC64_LOCKS`); untouched if unused.
+    atomic64_locks: OnceLock<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1106,6 +1111,10 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let driver_version = adapter
+            .as_ref()
+            .map_or(0, |a| a.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0));
+        let caps = crate::caps::query_device_caps(&device, adapter.as_ref(), driver_version);
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1122,8 +1131,10 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            caps,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            atomic64_locks: OnceLock::new(),
         })
     }
 }
@@ -4104,60 +4115,95 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
-    /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
-    pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
-            mesh
-        })
+    /// Detected GPU capability profile and fallback routing.
+    pub(crate) fn caps(&self) -> &crate::caps::GpuCaps {
+        &self.caps
     }
 
-    /// Whether the host GPU supports the depth bounds test; logged once.
+    /// Whether the host runs native hardware mesh shaders at shader model 6.6.
+    pub(crate) fn mesh_shaders(&self) -> bool {
+        self.caps.native_mesh_shaders()
+    }
+
+    /// Whether console mesh shaders are routed through the Compute-to-Graphics
+    /// emulation path (used on GPUs without hardware Mesh Shaders, such as Iris Xe).
+    pub(crate) fn emulate_mesh_shaders(&self) -> bool {
+        self.caps.emulate_mesh_shaders()
+    }
+
+    /// Whether console mesh shaders can run (either natively or via compute emulation).
+    pub(crate) fn mesh_supported(&self) -> bool {
+        self.caps.mesh_supported()
+    }
+
+    /// Whether the host GPU supports the depth bounds test.
     pub(crate) fn depth_bounds(&self) -> bool {
-        static BOUNDS: OnceLock<bool> = OnceLock::new();
-        *BOUNDS.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS2,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
+        self.caps.raw.depth_bounds_test
+    }
+
+    /// Whether the host GPU uses unified memory architecture (shared system RAM).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.caps.is_uma()
+    }
+
+    /// Whether the host GPU is Cache-Coherent UMA (e.g. Intel Iris Xe).
+    pub(crate) fn is_cache_coherent_uma(&self) -> bool {
+        self.caps.is_cache_coherent_uma()
+    }
+
+    /// Whether UMA memory optimizations are enabled for this session.
+    pub(crate) fn uma_optimizations(&self) -> bool {
+        self.caps.uma_optimizations
+    }
+
+    /// GPU virtual address of the lazily allocated 256 KiB spinlock table used
+    /// by software 64-bit typed image atomic emulation (`SLOT_ATOMIC64_LOCKS`).
+    pub(crate) fn atomic64_locks_va(&self) -> Option<u64> {
+        let res = self.atomic64_locks.get_or_init(|| {
+            let bytes = u64::from(victory_shader::emit::ATOMIC64_LOCK_WORDS) * 4;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
             };
-            let supported = ok && options.DepthBoundsTestSupported.as_bool();
-            tracing::info!(supported, "host depth bounds support");
-            supported
-        })
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid DEFAULT UAV buffer description; D3D12 zero-initializes committed buffers.
+            let ok = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out,
+                )
+            };
+            match ok {
+                Ok(()) => {
+                    if let Some(r) = &out {
+                        name(r, || "victory atomic64 lock table".into());
+                    }
+                    tracing::info!(bytes, "allocated software atomic64 lock table (SLOT_ATOMIC64_LOCKS)");
+                    out
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not allocate software atomic64 lock table");
+                    None
+                }
+            }
+        });
+        // SAFETY: committed buffer lives as long as Host.
+        res.as_ref().map(|r| unsafe { r.GetGPUVirtualAddress() })
     }
 
     /// A new list, open for recording.

@@ -1443,7 +1443,8 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            let max_wave = host_max_wave();
+            if wave == 64 && max_wave > 0 && max_wave <= 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -1542,7 +1543,15 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            let caps = crate::caps::target_caps();
+            let need_wave = if caps.relax_wave_size && !console_lanes {
+                // On variable-SIMD GPUs (Intel Xe-LP SIMD8/16/32), only force WaveSize
+                // when intra-wave LDS sharing actually spans more lanes than wave_lane_min.
+                one_wave && s.lds_dwords > 0 && group > caps.wave_lane_min.max(1)
+            } else {
+                console_lanes || (one_wave && s.lds_dwords > 0)
+            };
+            if need_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -2173,6 +2182,68 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let lo = self.s.m.select(c, on, lo, z);
         let hi = self.s.m.select(c, on, hi, z);
+        if crate::caps::target_caps().emulate_fp64 {
+            // Software IEEE-754 binary64 wave sum: avoids `flags::DOUBLES`
+            // on GPUs without DoublePrecisionFloatShaderOps (Intel Iris Xe).
+            self.s.flags |= flags::WAVE_OPS | flags::INT64;
+            let i32t = self.s.t.i32;
+            let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let lane_count = self.s.op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            let b_lo = self.s.m.extract(c, ballot, 0);
+            let b_hi = self.s.m.extract(c, ballot, 1);
+            let mut cur_lo = lo;
+            let mut cur_hi = hi;
+            let steps = if self.s.wave_size == Some(64) { 6 } else { 5 };
+            for step in 0..steps {
+                let c = self.cur;
+                let span = 1u32 << step;
+                let bit = self.s.m.i32(span);
+                let base_mask = self.s.m.i32(!(span - 1));
+                let partner_base = self.s.m.bin(c, Bin::And, self.s.m.bin(c, Bin::Xor, lane, bit), base_mask);
+                let in_wave = self.s.m.cmp(c, pred::IULT, partner_base, lane_count);
+                let k31 = self.s.m.i32(31);
+                let k32 = self.s.m.i32(32);
+                let lower = self.s.m.cmp(c, pred::IULT, partner_base, k32);
+                let word = self.s.m.select(c, lower, b_lo, b_hi);
+                let shift = self.s.m.bin(c, Bin::And, partner_base, k31);
+                let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
+                let run = self.s.m.i32(u32::MAX >> (32 - span));
+                let masked = self.s.m.bin(c, Bin::And, shifted, run);
+                let has_lane = self.s.m.cmp(c, pred::NE, masked, z);
+                let valid = self.s.m.bin(c, Bin::And, in_wave, has_lane);
+                let nth = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[masked]);
+                let from_lane = self.s.m.bin(c, Bin::Add, partner_base, nth);
+                let safe_lane = self.s.m.select(c, valid, from_lane, lane);
+                let raw_t_lo = self.read_lane(cur_lo, safe_lane);
+                let raw_t_hi = self.read_lane(cur_hi, safe_lane);
+                let t_lo = self.s.m.select(c, valid, raw_t_lo, z);
+                let t_hi = self.s.m.select(c, valid, raw_t_hi, z);
+                let a64 = self.join64(cur_lo, cur_hi);
+                let b64 = self.join64(t_lo, t_hi);
+                let sum64 = super::soft_fp64::emit_soft_f64_add(&mut self.s, self.cur, a64, b64);
+                let (next_lo, next_hi) = self.split64(sum64);
+                cur_lo = next_lo;
+                cur_hi = next_hi;
+            }
+            if self.exchange.is_some() {
+                if !self.all_lanes(self.cur_ir) {
+                    need(self.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
+                }
+                let (lo0, lo1) = self.exchange_halves(self.cur, cur_lo);
+                let (hi0, hi1) = self.exchange_halves(self.cur, cur_hi);
+                let d0 = self.join64(lo0, hi0);
+                let d1 = self.join64(lo1, hi1);
+                let total = super::soft_fp64::emit_soft_f64_add(&mut self.s, self.cur, d0, d1);
+                let (t_lo, t_hi) = self.split64(total);
+                cur_lo = t_lo;
+                cur_hi = t_hi;
+            }
+            return Ok(if high { cur_hi } else { cur_lo });
+        }
         self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
         let f64t = self.s.m.double();
         let i32t = self.s.t.i32;
@@ -10841,6 +10912,172 @@ impl<'a> Lower<'a> {
             };
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
+            if wide && crate::caps::target_caps().emulate_atomic64 {
+                // Software fallback for 64-bit typed/heap image atomics on GPUs
+                // lacking OPTIONS9/OPTIONS11 Int64 typed/heap atomic support.
+                // Uses a bounded wave-serialized 32-bit lock table (`SLOT_ATOMIC64_LOCKS`)
+                // plus `R32G32_UINT` typed UAV load/store (`0x205`).
+                self.s.flags |= flags::INT64 | flags::TYPED_UAV_LOADS | flags::WAVE_OPS;
+                let i64t = self.s.m.int(64);
+                let i32t = self.s.t.i32;
+                let i1t = self.s.t.i1;
+                let void = self.s.t.void;
+                let original = self.join64(vals[0], vals[1]);
+                let comparand = if compare {
+                    Some(self.join64(vals[2], vals[3]))
+                } else {
+                    None
+                };
+                // R32G32_UINT typed UAV handle (two u32 channels, no 64-bit atomic flag).
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x205))?;
+                let locks_h = self.s.root_uav_handle(super::shader::SLOT_ATOMIC64_LOCKS);
+                let at = self.begin_guarded(guard);
+
+                // Hash valid texture coordinates into a 32-bit lock slot byte offset.
+                let pre = self.cur;
+                let mut key = self.s.m.i32(0);
+                let primes = [73_856_093u32, 19_349_663u32, 83_492_791u32];
+                for (k, &prime) in primes.iter().enumerate().take(coords) {
+                    let p = self.s.m.i32(prime);
+                    let prod = self.s.m.bin(pre, Bin::Mul, cs[k], p);
+                    key = self.s.m.bin(pre, Bin::Xor, key, prod);
+                }
+                let mask = self.s.m.i32(super::shader::ATOMIC64_LOCK_WORDS - 1);
+                let bucket = self.s.m.bin(pre, Bin::And, key, mask);
+                let k2 = self.s.m.i32(2);
+                let byte_off = self.s.m.bin(pre, Bin::Shl, bucket, k2);
+
+                let hdr = self.s.m.new_block();
+                let try_lock = self.s.m.new_block();
+                let lock_attempt = self.s.m.new_block();
+                let crit = self.s.m.new_block();
+                let iter_next = self.s.m.new_block();
+                let exit = self.s.m.new_block();
+
+                let zero32 = self.s.m.i32(0);
+                let one32 = self.s.m.i32(1);
+                let max_spin = self.s.m.i32(1024);
+                let k_false = self.s.m.bool(false);
+                let k_true = self.s.m.bool(true);
+                let fence_mode = self.s.m.i32(2);
+
+                self.s.m.terminate(pre, Term::Br(hdr));
+
+                // Loop header: iterate until this lane completes or hits MAX_SPIN (TDR guard).
+                let phi_iter = self.s.m.phi(hdr, i32t);
+                let phi_done = self.s.m.phi(hdr, i1t);
+                let phi_res = self.s.m.phi(hdr, i64t);
+                let under = self.s.m.cmp(hdr, pred::IULT, phi_iter, max_spin);
+                let not_done = self.s.m.bin(hdr, Bin::Xor, phi_done, k_true);
+                let keep = self.s.m.bin(hdr, Bin::And, under, not_done);
+                self.s.m.terminate(hdr, Term::CondBr(keep, try_lock, exit));
+
+                // Wave serialization: only lanes targeting the first active lane's bucket contend.
+                let active_off = self.s.op(try_lock, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[byte_off]);
+                let is_mine = self.s.m.cmp(try_lock, pred::EQ, byte_off, active_off);
+                self.s.m.terminate(try_lock, Term::CondBr(is_mine, lock_attempt, iter_next));
+
+                // Acquire 32-bit spinlock: InterlockedCompareExchange(locks[byte_off], 0, 1).
+                let old_lock = self.s.op(
+                    lock_attempt,
+                    "atomicCompareExchange.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    79,
+                    &[locks_h, byte_off, iu, iu, zero32, one32],
+                );
+                let got_lock = self.s.m.cmp(lock_attempt, pred::EQ, old_lock, zero32);
+                self.s.m.terminate(lock_attempt, Term::CondBr(got_lock, crit, iter_next));
+
+                // Critical section: device fence -> typed load -> 64-bit op -> typed store -> fence -> unlock.
+                self.s.op(crit, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
+                let res_ret_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let loaded = self.s.op(
+                    crit,
+                    "textureLoad.i32",
+                    Attr::ReadOnly,
+                    res_ret_i32,
+                    66,
+                    &[h, iu, cs[0], cs[1], cs[2], iu, iu, iu],
+                );
+                let old_lo = self.s.m.extract(crit, loaded, 0);
+                let old_hi = self.s.m.extract(crit, loaded, 1);
+                self.cur = crit;
+                let old64 = self.join64(old_lo, old_hi);
+                let new64 = match op {
+                    "add" => self.s.m.bin(crit, Bin::Add, old64, original),
+                    "sub" => self.s.m.bin(crit, Bin::Sub, old64, original),
+                    "and" => self.s.m.bin(crit, Bin::And, old64, original),
+                    "or" => self.s.m.bin(crit, Bin::Or, old64, original),
+                    "xor" => self.s.m.bin(crit, Bin::Xor, old64, original),
+                    "smin" => {
+                        let lt = self.s.m.cmp(crit, pred::SLT, original, old64);
+                        self.s.m.select(crit, lt, original, old64)
+                    }
+                    "smax" => {
+                        let gt = self.s.m.cmp(crit, pred::SGT, original, old64);
+                        self.s.m.select(crit, gt, original, old64)
+                    }
+                    "umin" => {
+                        let lt = self.s.m.cmp(crit, pred::IULT, original, old64);
+                        self.s.m.select(crit, lt, original, old64)
+                    }
+                    "umax" => {
+                        let gt = self.s.m.cmp(crit, pred::IUGT, original, old64);
+                        self.s.m.select(crit, gt, original, old64)
+                    }
+                    "swap" => original,
+                    "cmpswap" => {
+                        let eq = self.s.m.cmp(crit, pred::EQ, old64, comparand.expect("comparand"));
+                        self.s.m.select(crit, eq, original, old64)
+                    }
+                    _ => unreachable!(),
+                };
+                let (new_lo, new_hi) = self.split64(new64);
+                let mask_xy = self.s.m.i8(0xF);
+                self.s.op(
+                    crit,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &[h, cs[0], cs[1], cs[2], new_lo, new_hi, zero32, zero32, mask_xy],
+                );
+                self.s.op(crit, "barrier", Attr::NoDuplicate, void, 80, &[fence_mode]);
+                let xchg_op = self.s.m.i32(8);
+                let _ = self.s.op(
+                    crit,
+                    "atomicBinOp.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    78,
+                    &[locks_h, xchg_op, byte_off, iu, iu, zero32],
+                );
+                self.s.m.terminate(crit, Term::Br(iter_next));
+
+                // Next iteration join block.
+                let done_next = self.s.m.phi(iter_next, i1t);
+                self.s.m.set_phi(done_next, vec![(k_true, crit), (k_false, try_lock), (k_false, lock_attempt)]);
+                let res_next = self.s.m.phi(iter_next, i64t);
+                self.s.m.set_phi(res_next, vec![(old64, crit), (phi_res, try_lock), (phi_res, lock_attempt)]);
+                let next_iter = self.s.m.bin(iter_next, Bin::Add, phi_iter, one32);
+                self.s.m.terminate(iter_next, Term::Br(hdr));
+
+                self.s.m.set_phi(phi_iter, vec![(zero32, pre), (next_iter, iter_next)]);
+                self.s.m.set_phi(phi_done, vec![(k_false, pre), (done_next, iter_next)]);
+                self.s.m.set_phi(phi_res, vec![(original, pre), (res_next, iter_next)]);
+
+                self.cur = exit;
+                if cache.glc {
+                    let old = self.end_guarded(at, &[(phi_res, original)])[0];
+                    let (lo, hi) = self.split64(old);
+                    self.write(inst, Reg::V(reg), lo, None);
+                    self.write(inst, Reg::V(reg + 1), hi, None);
+                } else {
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
