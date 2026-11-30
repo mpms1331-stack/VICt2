@@ -48,8 +48,10 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
     let same_sign = s.m.cmp(c, pred::EQ, big_sign, small_sign);
 
     let k52 = k64(s, 52);
-    let big_exp_raw = s.m.bin(c, Bin::And, s.m.bin(c, Bin::LShr, big, k52), exp_mask);
-    let small_exp_raw = s.m.bin(c, Bin::And, s.m.bin(c, Bin::LShr, small, k52), exp_mask);
+    let big_shr_52 = s.m.bin(c, Bin::LShr, big, k52);
+    let big_exp_raw = s.m.bin(c, Bin::And, big_shr_52, exp_mask);
+    let small_shr_52 = s.m.bin(c, Bin::LShr, small, k52);
+    let small_exp_raw = s.m.bin(c, Bin::And, small_shr_52, exp_mask);
 
     let big_frac = s.m.bin(c, Bin::And, big, frac_mask);
     let small_frac = s.m.bin(c, Bin::And, small, frac_mask);
@@ -89,7 +91,8 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
     let dropped_bits = s.m.bin(c, Bin::Shl, small_m, inv_shift_safe);
     let dropped_nz = s.m.cmp(c, pred::NE, dropped_bits, zero64);
     let small_nz = s.m.cmp(c, pred::NE, small_m, zero64);
-    let sticky_mid = s.m.select(c, diff_is_zero, s.m.bool(false), dropped_nz);
+    let bool_false = s.m.bool(false);
+    let sticky_mid = s.m.select(c, diff_is_zero, bool_false, dropped_nz);
     let sticky_cond = s.m.select(c, diff_ge_56, small_nz, sticky_mid);
     let sticky_bit = s.m.select(c, sticky_cond, one64, zero64);
     let small_aligned = s.m.bin(c, Bin::Or, shifted_base, sticky_bit);
@@ -103,7 +106,8 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
     let carry_bit = k64(s, 1u64 << 56);
     let has_carry = s.m.cmp(c, pred::IUGE, raw_m, carry_bit);
     let carry_sticky = s.m.bin(c, Bin::And, raw_m, one64);
-    let carry_m = s.m.bin(c, Bin::Or, s.m.bin(c, Bin::LShr, raw_m, one64), carry_sticky);
+    let raw_m_shr1 = s.m.bin(c, Bin::LShr, raw_m, one64);
+    let carry_m = s.m.bin(c, Bin::Or, raw_m_shr1, carry_sticky);
     let carry_e = s.m.bin(c, Bin::Add, big_exp, one64);
 
     // Case 2: cancellation / normalization needed (< 1 << 55) -> compute clz64(raw_m).
@@ -131,38 +135,29 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
     let grs = s.m.bin(c, Bin::And, norm_m, k7);
     let above_half = s.m.cmp(c, pred::IUGT, grs, k4);
     let at_half = s.m.cmp(c, pred::EQ, grs, k4);
-    let lsb_odd = s.m.cmp(c, pred::NE, s.m.bin(c, Bin::And, norm_m, k8_mask), zero64);
+    let lsb_bit = s.m.bin(c, Bin::And, norm_m, k8_mask);
+    let lsb_odd = s.m.cmp(c, pred::NE, lsb_bit, zero64);
     let tie_odd = s.m.bin(c, Bin::And, at_half, lsb_odd);
     let round_up = s.m.bin(c, Bin::Or, above_half, tie_odd);
     let round_inc = s.m.select(c, round_up, one64, zero64);
 
-    let mant_rounded = s.m.bin(c, Bin::Add, s.m.bin(c, Bin::LShr, norm_m, k3), round_inc);
+    let norm_m_shr3 = s.m.bin(c, Bin::LShr, norm_m, k3);
+    let mant_rounded = s.m.bin(c, Bin::Add, norm_m_shr3, round_inc);
     // Rounding carry out of bit 52 -> bit 53.
     let bit53 = k64(s, 1u64 << 53);
     let round_carry = s.m.cmp(c, pred::IUGE, mant_rounded, bit53);
-    let final_m = s.m.select(
-        c,
-        round_carry,
-        s.m.bin(c, Bin::LShr, mant_rounded, one64),
-        mant_rounded,
-    );
-    let final_e0 = s.m.select(
-        c,
-        round_carry,
-        s.m.bin(c, Bin::Add, norm_e, one64),
-        norm_e,
-    );
+    let mant_rounded_shr1 = s.m.bin(c, Bin::LShr, mant_rounded, one64);
+    let final_m = s.m.select(c, round_carry, mant_rounded_shr1, mant_rounded);
+    let norm_e_plus1 = s.m.bin(c, Bin::Add, norm_e, one64);
+    let final_e0 = s.m.select(c, round_carry, norm_e_plus1, norm_e);
 
     // If result stayed subnormal (bit 52 == 0), stored exponent is 0.
     let is_normal = s.m.cmp(c, pred::IUGE, final_m, imp_bit);
     let stored_e = s.m.select(c, is_normal, final_e0, zero64);
     let stored_frac = s.m.bin(c, Bin::And, final_m, frac_mask);
-    let packed_normal = s.m.bin(
-        c,
-        Bin::Or,
-        big_sign,
-        s.m.bin(c, Bin::Or, s.m.bin(c, Bin::Shl, stored_e, k52), stored_frac),
-    );
+    let stored_e_shl52 = s.m.bin(c, Bin::Shl, stored_e, k52);
+    let exp_and_frac = s.m.bin(c, Bin::Or, stored_e_shl52, stored_frac);
+    let packed_normal = s.m.bin(c, Bin::Or, big_sign, exp_and_frac);
 
     // Overflow to signed infinity if stored_e >= 0x7FF.
     let overflow = s.m.cmp(c, pred::IUGE, stored_e, exp_mask);
@@ -171,35 +166,23 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
 
     // Exact cancellation (raw_m == 0) -> +0.0 (IEEE-754 RNE rule unless both are -0.0).
     let exact_zero = s.m.cmp(c, pred::EQ, raw_m, zero64);
-    let both_neg = s.m.bin(
-        c,
-        Bin::And,
-        s.m.cmp(c, pred::NE, big_sign, zero64),
-        same_sign,
-    );
+    let big_is_neg = s.m.cmp(c, pred::NE, big_sign, zero64);
+    let both_neg = s.m.bin(c, Bin::And, big_is_neg, same_sign);
     let zero_res = s.m.select(c, both_neg, sign_mask, zero64);
     let res_no_special = s.m.select(c, exact_zero, zero_res, finite_res);
 
     // Fast checks for zero operands (preserves signed zero & avoids special issues).
     let small_is_zero = s.m.cmp(c, pred::EQ, small_mag, zero64);
     let big_is_zero = s.m.cmp(c, pred::EQ, big_mag, zero64);
-    let res_after_zero = s.m.select(
-        c,
-        big_is_zero,
-        zero_res,
-        s.m.select(c, small_is_zero, big, res_no_special),
-    );
+    let res_if_small_zero = s.m.select(c, small_is_zero, big, res_no_special);
+    let res_after_zero = s.m.select(c, big_is_zero, zero_res, res_if_small_zero);
 
     // Special values: NaN / Infinity (big_mag >= inf_bits, since |big| >= |small|).
     let big_is_special = s.m.cmp(c, pred::IUGE, big_mag, inf_bits);
     let big_is_nan = s.m.cmp(c, pred::IUGT, big_mag, inf_bits);
     let small_is_inf = s.m.cmp(c, pred::EQ, small_mag, inf_bits);
-    let inf_minus_inf = s.m.bin(
-        c,
-        Bin::And,
-        small_is_inf,
-        s.m.cmp(c, pred::NE, big_sign, small_sign),
-    );
+    let diff_signs = s.m.cmp(c, pred::NE, big_sign, small_sign);
+    let inf_minus_inf = s.m.bin(c, Bin::And, small_is_inf, diff_signs);
     let special_is_nan = s.m.bin(c, Bin::Or, big_is_nan, inf_minus_inf);
     let quiet_big = s.m.bin(c, Bin::Or, big, qnan_bits);
     let nan_out = s.m.select(c, big_is_nan, quiet_big, qnan_bits);
@@ -210,12 +193,13 @@ pub(super) fn emit_soft_f64_add(s: &mut Shader, c: usize, a: V, b: V) -> V {
 }
 
 /// Computes leading zeros of a 64-bit unsigned integer using DXIL `FirstbitHi`
-/// (`dx.op.unaryBits.i32`, opcode 31) on the high and low 32-bit halves.
+/// (`dx.op.unaryBits.i32`, opcode 33) on the high and low 32-bit halves.
 /// Returns 64 when `x == 0`.
 fn emit_clz64(s: &mut Shader, c: usize, x: V, i32t: super::bitcode::Ty, i64t: super::bitcode::Ty) -> V {
     let k32_64 = s.m.int_const(i64t, 32);
     let lo32 = s.m.cast(c, Cast::Trunc, x, i32t);
-    let hi32 = s.m.cast(c, Cast::Trunc, s.m.bin(c, Bin::LShr, x, k32_64), i32t);
+    let x_shr_32 = s.m.bin(c, Bin::LShr, x, k32_64);
+    let hi32 = s.m.cast(c, Cast::Trunc, x_shr_32, i32t);
 
     // DXIL FirstbitHi unsigned (opcode 33): returns bit offset from MSB (0..31),
     // i.e. leading zero count, or -1 when input is 0.
