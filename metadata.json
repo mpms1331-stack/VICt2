@@ -1,0 +1,5 @@
+{
+  "name": "VIctory LITE — Iris Xe & 4GB VRAM Workbench",
+  "description": "Web workbench for VIctory LITE (VICt3): PE32+ & HLE coverage census, DXBC/SGD5 shader container inspector, Intel Iris Xe GPU capability router, launcher profile builder, and 0x887A0005 DRED log analyzer.",
+  "requestFramePermissions": []
+}

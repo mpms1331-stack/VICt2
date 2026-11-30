@@ -1,8 +1,24 @@
-# VIctory LITE
+# VIctory LITE — Intel Iris Xe Compatibility 0.2.0
 
-A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) specifically tuned to run on **4 GB VRAM GPUs and 16 GB RAM** (tested on **NVIDIA GTX 1650 4 GB + Ryzen 5 5500 + 16 GB DDR4** with Windows 11 and an SSD pagefile).
+A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) tuned for **4 GB VRAM GPUs / 16 GB RAM** and extended with an **experimental Intel Iris Xe (Xe-LP / Gen12.2) compatibility layer** for **XSEmu** custom runners.
 
 **This repository contains no game files, code, or assets.** You need your own legally obtained copy/dump of the title. It is not affiliated with or endorsed by the game's developer or publisher.
+
+## Intel Iris Xe Compatibility 0.2.0 (`feature/intel-iris-xe-graphics-compatibility`)
+
+> **Experimental — Pending Real-Hardware Validation:** Built and cross-type-checked for `x86_64-pc-windows-msvc` (`--release --locked`) with automated unit tests and `cargo xtask policy` passing. Real-hardware verification on an Intel Iris Xe laptop (e.g. Samsung Galaxy Book 4, Core i5-1335U, 16 GB RAM, Windows 11, XSEmu) is required — see [docs/intel-iris-xe-compatibility.md](docs/intel-iris-xe-compatibility.md) for the complete architecture and test protocol.
+
+What `0.2.0` adds without regressing discrete NVIDIA/AMD/Intel Arc GPUs:
+
+* **Release-Enabled `0x887A0005` Diagnostics & DRED (`diag.rs`):** Always compiled into `--release` builds (including XSEmu). Enables D3D12 DRED Auto-Breadcrumbs + Page Fault tracking, tracks active GPU stages and PSOs, writes `victory-gpu-diag.log` on `DXGI_ERROR_DEVICE_REMOVED`, and halts follow-up submissions cleanly after device loss.
+* **Mesh-to-Compute Emulation Path (`victory-shader` + `victory-gpu`):** Automatically activates when the host GPU lacks hardware Mesh Shaders (Intel Iris Xe / Xe-LP) or when forced via `VICTORY_FORCE_CONVENTIONAL_RENDERER=1`. Lowers console `ms_6_6` shaders into SM 6.6 `cs_6_6` compute shaders writing into lazily allocated intermediate GPU ring buffers (`32 MiB` default on UMA), paired with a synthetic SM 6.6 vertex puller (`vs_6_6`), `SV_PrimitiveID` per-primitive (`PSG1`) pixel-shader patching, chunked `DispatchMesh`, and GPU-side `ExecuteIndirect(DISPATCH_MESH)` expansion with zero CPU readback.
+* **Intel Xe-LP `0x887A0005` Stability Fixes & UMA Defaults:** Reverts `VICTORY_INPLACE` default to `0` on UMA (avoiding Xe-LP `OpenExistingHeapFromAddress1` page faults), guards unbound `SLOT_ATOMIC64_LOCKS` root UAVs, lowers software Int64 atomic spinlock bound to `256` for Xe-LP TDR safety, defaults constrained UMA display mode to `1280x720`, clamps GPU budget via `VICTORY_MAX_GPU_MEMORY_MB`, and gates depth-bounds / tiled resources behind capability checks.
+* **i5-1335U Hybrid CPU Scheduling & Profile-Isolated Caches:** Automatically detects narrow-P-core hybrid CPUs (2P+8E) and steers `victory-list` (4 workers) and `uploads ahead` (2 workers) onto E-cores. Isolates both shader cache (`VSH2`) and PSO cache (`host-pipelines-<profile_hash>.bin`) by GPU capability profile and compatibility switches.
+* **XSEmu Workspace Compatibility Preserved:** Keeps root `Cargo.toml`, real `Cargo.lock`, `apps/victory`, `crates/victory-formats` (including `bcpack-tables.bin`), and `cargo xtask policy` compliance intact.
+
+Full variable reference, architecture diagram, and step-by-step XSEmu test checklist: **[docs/intel-iris-xe-compatibility.md](docs/intel-iris-xe-compatibility.md)** | **[CHANGELOG.md](CHANGELOG.md)**.
+
+---
 
 ## What this 4 GB VRAM fork adds
 
