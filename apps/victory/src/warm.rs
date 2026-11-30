@@ -38,29 +38,32 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-        {
-            done.insert(key);
-        }
-    }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let done = completed_for(&listed, &fingerprint);
+    let bad_text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad: HashSet<&str> = if again {
+        HashSet::new()
+    } else {
+        bad_text
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.splitn(3, ' ');
+                (words.next() == Some(fingerprint.as_str())).then(|| words.next()).flatten()
+            })
+            .collect()
+    };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || (!done.contains(key) && !bad.contains(key))) && (!used || early.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or((cores * 2 / 3).clamp(1, 2)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -81,6 +84,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
+                        let outcomes = Mutex::new(Vec::<(usize, bool)>::new());
                         let (made, ended) = child(rest, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -89,22 +93,35 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
+                            if count % 50 == 0 {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
+                            lock(&outcomes).push((n, there));
+                            if !there {
+                                println!("pipeline {} did not produce a usable host pipeline", keys[n]);
+                                let _ = writeln!(lock(&bad_out), "{fingerprint} {} host pipeline creation failed", keys[n]);
                             }
-                            _ => break,
+                        });
+                        if ended.is_none() {
+                            for (n, there) in lock(&outcomes).iter().copied() {
+                                if there {
+                                    let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                }
+                            }
+                        }
+                        rest = &rest[made.min(rest.len())..];
+                        match ended {
+                            Some(why) => {
+                                if let Some((&n, after)) = rest.split_first() {
+                                // The one it was at.
+                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{fingerprint} {} {why}", keys[n]);
+                                    rest = after;
+                                }
+                                lock(&state).2 += 1;
+                            }
+                            None => break,
                         }
                     }
                 }
@@ -124,7 +141,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if refused != 0 || crashed != 0 {
+        anyhow::bail!("pipeline warm-up incomplete: {refused} variants unavailable, {crashed} workers failed; missing work will be retried on the next launch");
+    }
     Ok(())
+}
+
+fn completed_for(list: &str, fingerprint: &str) -> HashSet<String> {
+    list.lines()
+        .filter_map(|line| {
+            let (of, key) = line.split_once(' ')?;
+            (of == fingerprint).then(|| key.to_owned())
+        })
+        .collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -145,8 +174,13 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let Ok(mut process) = spawned else {
+        return (0, Some("could not start warm-up worker".into()));
+    };
+    let Some(out) = process.stdout.take() else {
+        let _ = process.kill();
+        return (0, Some("warm-up worker has no output channel".into()));
+    };
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
@@ -177,14 +211,15 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return (these.len(), None);
+    if well && made == these.len() {
+        return (made, None);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
+    let why = if well { format!("reported {made} of {} pipelines", these.len()) } else { why };
     (made, Some(why))
 }
 
@@ -194,7 +229,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
+    let failed = AtomicBool::new(false);
     known::make(dir, &these, |n, came| {
+        if matches!(came, Some((_, false))) {
+            failed.store(true, Ordering::Relaxed);
+        }
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -204,7 +243,24 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    if !victory_hle::modules::d3d12x::save_pipeline_cache() {
+        failed.store(true, Ordering::Relaxed);
+        let _ = writeln!(out, "pipeline cache persistence failed");
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
-    std::process::exit(0)
+    std::process::exit(if failed.load(Ordering::Relaxed) { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn warm_completion_is_reused_only_for_the_same_build_and_adapter() {
+        let done = super::completed_for(
+            "gpuA pso-1\ngpuB pso-1\ngpuA pso-2\nmalformed\n",
+            "gpuA",
+        );
+        assert_eq!(done, std::collections::HashSet::from(["pso-1".to_owned(), "pso-2".to_owned()]));
+        assert!(!super::completed_for("gpuA pso-1\n", "gpuB").contains("pso-1"));
+    }
 }

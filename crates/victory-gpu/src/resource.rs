@@ -1448,6 +1448,44 @@ fn pressure_cap_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRESSURE_CAP").is_some_and(|v| v != "0"))
 }
 
+/// Whether the pressure cap holds now, with hysteresis: on at >= 92 % of
+/// the card's budget, off again only below 85 %. A single 90 % line made
+/// a card that sits at the line (2.9 of 3.0 GB on 4 GB cards) flip every
+/// 250 ms: textures made while it was on came out halved, and the title's
+/// next ask for them while it was off had them made again at full size,
+/// which pushed the card back over the line and halved the next ones.
+/// That churn shows as blurry, popping textures and as re-upload stalls.
+#[cfg(windows)]
+fn pressure_capped() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ON: AtomicBool = AtomicBool::new(false);
+    let pct = cached_vram_percent();
+    let on = next_pressure_cap(ON.load(Relaxed), pct);
+    ON.store(on, Relaxed);
+    on
+}
+
+/// [`pressure_capped`]'s step: whether the cap holds at `pct` percent of
+/// the budget when it held (`was`) before.
+#[cfg(any(windows, test))]
+fn next_pressure_cap(was: bool, pct: u64) -> bool {
+    if was { pct >= 85 } else { pct >= 92 }
+}
+
+#[cfg(test)]
+mod pressure_cap_tests {
+    use super::next_pressure_cap;
+
+    #[test]
+    fn holds_between_its_lines() {
+        assert!(!next_pressure_cap(false, 91));
+        assert!(next_pressure_cap(false, 92));
+        assert!(next_pressure_cap(true, 89));
+        assert!(next_pressure_cap(true, 85));
+        assert!(!next_pressure_cap(true, 84));
+    }
+}
+
 /// Whether the 3D world's render targets are allocated (`>= 650 MiB`).
 /// Before the 3D world starts (title screen, menus, initial loading screens),
 /// this is `false` so NO textures (including 2048x1024 / 2048x2048 BC7 loading
@@ -1490,7 +1528,7 @@ fn capped_world_mip(desc: &ResourceDesc) -> u32 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    if pressure_cap_on() && cached_vram_percent() >= 90 {
+    if pressure_cap_on() && pressure_capped() {
         cap = cap.map(|c| (c / 2).max(128));
     }
     if let Some(cap) = cap {

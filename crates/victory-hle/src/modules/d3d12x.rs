@@ -78,6 +78,17 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Flushes pipelines compiled by the offline warm-up child before it exits.
+#[cfg(windows)]
+pub fn save_pipeline_cache() -> bool {
+    victory_gpu::pipeline::save_pipeline_cache()
+}
+
+#[cfg(not(windows))]
+pub fn save_pipeline_cache() -> bool {
+    false
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

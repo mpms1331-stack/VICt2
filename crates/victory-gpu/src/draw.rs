@@ -2976,20 +2976,19 @@ impl State {
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                crate::texture::ahead::take(
+                    resource,
+                    first,
+                    there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                    |job| {
+                        if let Some(handle) = heap.handle(index) {
+                            host.texture_slot_show_ahead(job, index, handle);
+                        }
+                    },
+                )
             } else {
                 None
             };
-            if let Some(ahead) = &ahead {
-                use crate::texture::ahead::Taken;
-                let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
-                }
-                if let Taken::New(job) = ahead {
-                    crate::texture::ahead::send(job);
-                }
-            }
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
                 break;

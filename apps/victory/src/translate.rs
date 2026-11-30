@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -271,8 +271,10 @@ pub fn run(
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // Shader containers and emitted DXIL can each occupy substantial memory.
+    // Keep cold-cache work bounded on 16 GB systems; callers can opt in to
+    // more workers explicitly with --jobs.
+    let threads = jobs.unwrap_or(2).clamp(1, 4);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -398,36 +400,52 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads = jobs.unwrap_or(2).clamp(1, 4);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
+    let reused = AtomicUsize::new(0);
+    let visited = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            let metadata = entry
+                .metadata()
+                .with_context(|| format!("reading metadata for {}", entry.path().display()))?;
+            if metadata.len() > MAX_FILE {
                 continue;
-            };
+            }
+            let data = std::fs::read(entry.path())
+                .with_context(|| format!("reading {}", entry.path().display()))?;
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
+                            let Some(bytes) = job.bytes() else {
+                                let mut failed = lock(&failed);
+                                failed.entry("corrupt shader record".to_owned())
+                                    .or_insert_with(|| (0, "record could not be decoded".to_owned())).0 += 1;
+                                continue;
+                            };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
+                            let n = visited.fetch_add(1, Ordering::Relaxed) + 1;
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
+                                Ok(was_cached) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                    if was_cached {
+                                        reused.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if n.is_multiple_of(250) {
+                                        println!("shader precompile: {n} completed ({} reused, {:.0} s)", reused.load(Ordering::Relaxed), started.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(why) => {
@@ -442,14 +460,23 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let completed = done.load(Ordering::Relaxed);
+    let reused = reused.load(Ordering::Relaxed);
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        "{completed} shaders in the persistent cache ({} translated, {reused} reused), {} failed, {:.0} s",
+        completed.saturating_sub(reused),
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    let failures = failed.values().map(|f| f.0).sum::<usize>();
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
+    }
+    if visited.load(Ordering::Relaxed) == 0 {
+        anyhow::bail!("no shader containers were found; no precompile receipt should be written");
+    }
+    if failures != 0 {
+        anyhow::bail!("{failures} unique shaders failed translation or cache validation");
     }
     Ok(())
 }

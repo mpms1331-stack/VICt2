@@ -21,6 +21,8 @@ use victory_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static TRANSLATIONS: AtomicU64 = AtomicU64::new(0);
+static TRANSLATION_US: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -35,6 +37,19 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Completed shader translation count and cumulative translation time.
+pub(crate) fn translation_stats() -> (u64, u64) {
+    (TRANSLATIONS.load(Ordering::Relaxed), TRANSLATION_US.load(Ordering::Relaxed))
+}
+
+fn translate_timed(container: &[u8]) -> Result<HostShader, String> {
+    let started = std::time::Instant::now();
+    let result = victory_shader::emit::translate(container).map_err(|e| e.to_string());
+    TRANSLATIONS.fetch_add(1, Ordering::Relaxed);
+    TRANSLATION_US.fetch_add(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+    result
 }
 
 /// What identifies a translation beside its container: the translator
@@ -92,6 +107,12 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    if let Some(host) = crate::host::host() {
+        hash.update(&host.driver().to_le_bytes());
+        for value in host.adapter_identity() {
+            hash.update(&value.to_le_bytes());
+        }
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -105,25 +126,44 @@ pub(crate) fn translation() -> [u8; 32] {
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    let _ = crate::host::host();
-    let misses = MISSES.load(Ordering::Relaxed);
-    host_shader(container)?;
-    // (Counts other threads' misses too: the caller only adds them up.)
-    Ok(MISSES.load(Ordering::Relaxed) == misses)
+    crate::host::host().ok_or_else(|| "D3D12 host device is unavailable".to_owned())?;
+    let cache = CACHE.get().ok_or_else(|| "shader cache is unavailable".to_owned())?;
+    let converter = Translate { translate: translate_timed, ran: AtomicBool::new(false) };
+    for _ in 0..2 {
+        let path = cache
+            .get_or_convert_with_prefix(&converter, &build(), container)
+            .map_err(|e| format!("{e:#}"))?;
+        match std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+            Some(_) => {
+                let compiled = converter.ran.load(Ordering::Relaxed);
+                if compiled {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(!compiled);
+            }
+            None => {
+                tracing::warn!(path = %path.display(), "removing invalid shader cache entry during precompile");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Err("shader translation did not produce a valid persistent cache entry".into())
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
+        Some(cache) => cached(cache, &build(), container, translate_timed),
+        None => translate_timed(container),
     }
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out. `ran` tells a miss from a hit.
+/// The cache entry's converter: the container in, the encoded translation
+/// out. The build fingerprint is supplied separately as key material so a
+/// cache lookup does not allocate a copy of the full shader container.
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
@@ -139,7 +179,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
 }
@@ -150,14 +190,13 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_with_prefix(&converter, build, container)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
